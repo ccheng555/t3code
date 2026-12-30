@@ -189,6 +189,12 @@ function mapDpopSocketError(
     : mapRemoteDpopEnvironmentError(error, connectionMethod);
 }
 
+/** The host never judged the token: no answer came, or only the tunnel's own error page. */
+const isUndelivered = (error: RemoteEnvironmentAuthError | ConnectionAttemptError) =>
+  error._tag === "RemoteEnvironmentAuthTimeoutError" ||
+  error._tag === "RemoteEnvironmentAuthFetchError" ||
+  (error._tag === "RemoteEnvironmentAuthUndeclaredStatusError" && error.status >= 500);
+
 function approvalPendingError(
   hostLabel: string,
   thumbprint: string,
@@ -426,7 +432,7 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
     }
   });
 
-  // A token the host or its tunnel turned down is never used again. It stays saved as expired,
+  // A token the host turned down is never used again. It stays saved as expired,
   // because during a relay outage it is what this device renews with.
   const expireRejectedToken = Effect.fnUntraced(function* (
     environmentId: EnvironmentId,
@@ -442,6 +448,26 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
         new TokenStore.RemoteDpopAccessToken({ ...cached.value, expiresAtEpochMs: 0 }),
       );
       tokenOwners.delete(environmentId);
+      tokenCacheVersions.set(environmentId, ++tokenCacheVersion);
+    }
+  });
+
+  // No host refused a token that its tunnel did not deliver, so direct addresses go on with it.
+  // T3 Connect asks the relay for a new one, which can name another tunnel.
+  const markUndelivered = Effect.fnUntraced(function* (
+    environmentId: EnvironmentId,
+    accessToken: string,
+  ) {
+    const cached = yield* tokenStore.get(environmentId);
+    if (
+      Option.isSome(cached) &&
+      cached.value.accessToken === accessToken &&
+      cached.value.expiresAtEpochMs > 0 &&
+      cached.value.undelivered !== true
+    ) {
+      yield* tokenStore.put(
+        new TokenStore.RemoteDpopAccessToken({ ...cached.value, undelivered: true }),
+      );
       tokenCacheVersions.set(environmentId, ++tokenCacheVersion);
     }
   });
@@ -601,6 +627,7 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
         label: descriptor.label,
         accessToken: access.access_token,
         expiresAtEpochMs: (yield* Clock.currentTimeMillis) + access.expires_in * 1_000,
+        undelivered: false,
       });
       return Option.some<IssuedDpopToken>({
         token,
@@ -714,7 +741,8 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
         yield* readSavedToken,
         (token) =>
           token.expiresAtEpochMs > now + DPOP_ACCESS_TOKEN_REFRESH_SKEW_MS &&
-          token.accessToken !== input.rejectedAccessToken,
+          token.accessToken !== input.rejectedAccessToken &&
+          (input.directHttpBaseUrl !== undefined || token.undelivered !== true),
       );
     });
     const selected = yield* tokenLock.withPermits(1)(
@@ -1072,16 +1100,22 @@ const makeWithOptions = Effect.fn("RemoteEnvironmentAuthorization.make")(functio
           return yield* mapDpopSocketError(cachedSocket.failure, connectionMethod);
         }
         yield* assertSession(selected.identity);
-        selected = yield* getDpopToken({
-          ...request,
-          rejectedAccessToken: selected.token.accessToken,
-        });
+        const { accessToken } = selected.token;
+        if (isUndelivered(cachedSocket.failure)) {
+          yield* tokenLock.withPermits(1)(
+            markUndelivered(input.expectedEnvironmentId, accessToken),
+          );
+          selected = yield* getDpopToken(request);
+        } else {
+          selected = yield* getDpopToken({ ...request, rejectedAccessToken: accessToken });
+        }
       }
       const socket = yield* openSocket(selected);
       if (Result.isFailure(socket)) {
         if (endpoint === undefined || socket.failure._tag === "ConnectionBlockedError") {
+          const giveUp = isUndelivered(socket.failure) ? markUndelivered : expireRejectedToken;
           yield* tokenLock.withPermits(1)(
-            expireRejectedToken(input.expectedEnvironmentId, selected.token.accessToken),
+            giveUp(input.expectedEnvironmentId, selected.token.accessToken),
           );
         }
         return yield* mapDpopSocketError(socket.failure, connectionMethod);

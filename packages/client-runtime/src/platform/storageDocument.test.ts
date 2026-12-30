@@ -268,10 +268,20 @@ describe("ConnectionCatalogDocument", () => {
       new RelayConnectionRegistration({ target: RELAY_TARGET }),
     );
 
-    expect(putRemoteDpopTokenInCatalog(registered, REMOTE_TOKEN)).toEqual({
-      ...registered,
-      remoteDpopTokens: [REMOTE_TOKEN],
+    const stored = putRemoteDpopTokenInCatalog(registered, REMOTE_TOKEN);
+    expect(stored).toEqual({ ...registered, remoteDpopTokens: [REMOTE_TOKEN] });
+
+    // Noting that a tunnel did not deliver it never brings back one the host refused meanwhile.
+    const undelivered = new TokenStore.RemoteDpopAccessToken({
+      ...REMOTE_TOKEN,
+      undelivered: true,
     });
+    const marked = putRemoteDpopTokenInCatalog(stored, undelivered);
+    expect(marked.remoteDpopTokens).toEqual([undelivered]);
+    const expired = new TokenStore.RemoteDpopAccessToken({ ...undelivered, expiresAtEpochMs: 0 });
+    const refused = putRemoteDpopTokenInCatalog(marked, expired);
+    expect(refused.remoteDpopTokens).toEqual([expired]);
+    expect(putRemoteDpopTokenInCatalog(refused, undelivered)).toBe(refused);
   });
 
   it("does not store DPoP tokens for a different environment or connection kind", () => {

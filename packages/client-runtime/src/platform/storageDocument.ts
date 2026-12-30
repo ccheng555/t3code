@@ -344,6 +344,19 @@ export function putRemoteDpopTokenInCatalog(
   if (!registered) {
     return document;
   }
+  // Another tab can have replaced or expired the token since this one read it. A write that
+  // expires it always counts.
+  const isStale =
+    token.undelivered === true &&
+    token.expiresAtEpochMs > 0 &&
+    !document.remoteDpopTokens.some(
+      (saved) =>
+        saved.accessToken === token.accessToken &&
+        saved.expiresAtEpochMs === token.expiresAtEpochMs,
+    );
+  if (isStale) {
+    return document;
+  }
   return {
     ...document,
     remoteDpopTokens: replaceCatalogValue(

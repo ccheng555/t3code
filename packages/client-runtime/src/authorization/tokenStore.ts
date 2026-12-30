@@ -17,6 +17,8 @@ export class RemoteDpopAccessToken extends Schema.Class<RemoteDpopAccessToken>(
   accessToken: Schema.String,
   expiresAtEpochMs: Schema.Number,
   dpopThumbprint: Schema.String,
+  /** Its tunnel gave no answer, so only direct addresses still use it. */
+  undelivered: Schema.optionalKey(Schema.Boolean),
 }) {}
 
 export class RemoteDpopAccessTokenStore extends Context.Service<
